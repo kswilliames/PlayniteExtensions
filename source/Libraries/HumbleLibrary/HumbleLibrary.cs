@@ -14,6 +14,7 @@ using System.Reflection;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Controls;
 using PlayniteExtensions.Common;
@@ -45,9 +46,15 @@ namespace HumbleLibrary
 
         public string ExtrasFile { get; set; }
 
+        public string PlatformCacheFile { get; set; }
+
         public const string ExtrasPrefix = "humble_extras";
 
         public const string ExtrasSource = "Humble Extras";
+
+        public const string LibraryLinkName = "Humble Library";
+
+        public const string LibraryUrl = @"https://www.humblebundle.com/home/library";
 
         public HumbleLibrary(IPlayniteAPI api) : base(
             "Humble",
@@ -61,6 +68,7 @@ namespace HumbleLibrary
             SettingsViewModel = new HumbleLibrarySettingsViewModel(this, PlayniteApi);
             UserAgent = $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36 Playnite/{api.ApplicationInfo.ApplicationVersion.ToString(2)}";
             ExtrasFile = Path.Combine(GetPluginUserDataPath(), "extras.dat");
+            PlatformCacheFile = Path.Combine(GetPluginUserDataPath(), "platforms.json");
         }
 
         public List<InstalledTroveGame> GetInstalledGames()
@@ -120,9 +128,14 @@ namespace HumbleLibrary
             return games;
         }
 
-        private static string GetGameId(Order.SubProduct product)
+        /// <summary>
+        /// Games from the redesigned library are keyed by Humble's content id, which is the same for every owner of
+        /// the product. Before 2026 the id was "{machine_name}_{human_name}"; the new site no longer exposes machine
+        /// names, so those entries are matched by name and moved to the new id (see AdoptOldEntry).
+        /// </summary>
+        private static string GetGameId(LibraryItem item)
         {
-            return $"{product.machine_name}_{product.human_name}";
+            return item.contentId.IsNullOrEmpty() ? item.id : item.contentId;
         }
 
         private static string GetOldTroveGameId(TroveGame troveGame)
@@ -180,145 +193,106 @@ namespace HumbleLibrary
             return games.OrderBy(a => a.Name).ToList();
         }
 
-        public List<Order.SubProduct> GetLibraryGames(List<Order> orders)
+        /// <summary>
+        /// The DRM-free games to import: DRM-free items with a Windows download. With "ignore third-party store
+        /// games" on, a game that also came with a store key (Steam, GOG, ...) is left to that store's library, unless
+        /// "import DRM-free versions" is on too.
+        /// </summary>
+        public List<LibraryItem> GetLibraryGames(List<LibraryItem> items)
         {
-            var selectedProducts = new List<Order.SubProduct>();
-            var allTpks = orders.SelectMany(a => a.tpkd_dict?.all_tpks).ToList();
-
-            foreach (var order in orders)
+            var keyTitles = new HashSet<string>(
+                items.Where(a => a.IsKey && !a.title.IsNullOrEmpty()).Select(a => NormalizeTitle(a.title)),
+                StringComparer.OrdinalIgnoreCase);
+            var selected = new List<LibraryItem>();
+            var addedTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items.Where(a => a.IsDrmFree && !a.title.IsNullOrEmpty()))
             {
-                if (order.subproducts.HasItems())
-                {
-                    foreach (var product in order.subproducts)
-                    {
-                        var alreadyAdded = selectedProducts.FirstOrDefault(a => a.human_name == product.human_name);
-                        if (alreadyAdded != null)
-                        {
-                            continue;
-                        }
-
-                        if (product.downloads?.Any(a => a.platform == "windows") == true)
-                        {
-                            if (SettingsViewModel.Settings.IgnoreThirdPartyStoreGames && order.tpkd_dict?.all_tpks.HasItems() == true)
-                            {
-                                var exst = allTpks.FirstOrDefault(a =>
-                                    !a.human_name.IsNullOrEmpty() &&
-                                    (a.human_name.Equals(product.human_name, StringComparison.OrdinalIgnoreCase) ||
-                                    Regex.IsMatch(a.human_name, Regex.Escape(product.human_name) + @".+\sKey$", RegexOptions.IgnoreCase) ||
-                                    Regex.IsMatch(a.human_name, Regex.Escape(product.human_name) + @".*\s\(?Steam\)?$", RegexOptions.IgnoreCase) ||
-                                    Regex.IsMatch(a.human_name + @"\s*+$", Regex.Escape(product.human_name), RegexOptions.IgnoreCase)));
-
-                                if (exst != null && !SettingsViewModel.Settings.ImportThirdPartyDrmFree)
-                                {
-                                    continue;
-                                }
-                            }
-
-                            selectedProducts.Add(product);
-                        }
-                    }
-                }
-            }
-
-            return selectedProducts;
-        }
-
-        public List<GameMetadata> GetLibraryExtras(List<Order> orders)
-        {
-            var extras = new List<GameMetadata>();
-            var jsonData = LoadExtrasFile();
-            foreach (var order in orders)
-            {
-                var gameKey = order.gamekey;
-                if (!order.subproducts.HasItems())
+                if (item.platforms?.Contains("windows") != true)
                 {
                     continue;
                 }
 
-                var productName = order.product.machine_name;
-                foreach (var subProduct in order.subproducts)
+                var title = NormalizeTitle(item.title);
+                if (SettingsViewModel.Settings.IgnoreThirdPartyStoreGames &&
+                    !SettingsViewModel.Settings.ImportThirdPartyDrmFree &&
+                    keyTitles.Contains(title))
                 {
-                    var subproductHumanName = subProduct.human_name.RemoveTrademarks();
-                    var subproductName = subProduct.machine_name;
-                    if (!subProduct.downloads.HasItems())
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    foreach (var download in subProduct.downloads)
-                    {
-                        var downloadName = download.machine_name;
-                        if (!download.download_struct.HasItems())
-                        {
-                            continue;
-                        }
-
-                        switch (download.platform)
-                        {
-                            case "windows":
-                            case "mac":
-                            case "linux":
-                                continue;
-                            case "asmjs":
-                                var extraAsGame = new GameMetadata()
-                                {
-                                    GameId = $"{ExtrasPrefix}_{productName}_{subproductName}_{downloadName}_{download.platform}",
-                                    Source = new MetadataNameProperty(ExtrasSource),
-                                    Name = $"{subproductHumanName} asm.js version ({order.product.human_name})"
-                                };
-                                extras.Add(extraAsGame);
-                                jsonData[extraAsGame.GameId] = new Extra
-                                {
-                                    PermanentUrl = $"https://www.humblebundle.com/play/asmjs/{downloadName}/{gameKey}"
-                                };
-                                continue;
-                        }
-
-                        foreach (var actualDownload in download.download_struct)
-                        {
-                            var extraAsGame = new GameMetadata()
-                            {
-                                GameId = $"{ExtrasPrefix}_{productName}_{subproductName}_{downloadName}_{actualDownload.name}",
-                                Source = new MetadataNameProperty(ExtrasSource),
-                                Name = $"{subproductHumanName} {download.platform} {actualDownload.name} ({order.product.human_name})"
-                            };
-                            extras.Add(extraAsGame);
-                            jsonData[extraAsGame.GameId] = new Extra
-                            {
-                                GameKey = gameKey,
-                                Md5 = actualDownload.md5
-                            };
-                        }
-                    }
+                if (addedTitles.Add(title))
+                {
+                    selected.Add(item);
                 }
             }
 
-            FileSystem.PrepareSaveFile(ExtrasFile);
-            Encryption.EncryptToFile(
-                ExtrasFile,
-                Serialization.ToJson(jsonData),
-                Encoding.UTF8,
-                WindowsIdentity.GetCurrent().User.Value);
-            return extras;
+            return selected;
         }
 
-        private Dictionary<string, Extra> LoadExtrasFile()
+        // Key titles often carry a suffix the DRM-free title doesn't ("Game Steam Key", "Game (Steam)").
+        private static string NormalizeTitle(string title)
+        {
+            var name = title.RemoveTrademarks().Trim();
+            name = Regex.Replace(name, @"\s*\(?(Steam|GOG|Epic|Origin|Uplay|Ubisoft)\)?\s*(Key)?$", string.Empty, RegexOptions.IgnoreCase);
+            name = Regex.Replace(name, @"\s+Key$", string.Empty, RegexOptions.IgnoreCase);
+            return name.Trim();
+        }
+
+        /// <summary>
+        /// Moves an entry imported before 2026 ("{machine_name}_{human_name}") to the new content id, so its
+        /// playtime, categories and install state are kept.
+        /// </summary>
+        private Game AdoptOldEntry(LibraryItem item, string gameId)
+        {
+            var suffix = "_" + item.title;
+            var old = PlayniteApi.Database.Games.FirstOrDefault(a =>
+                a.PluginId == Id &&
+                a.GameId != gameId &&
+                !a.GameId.StartsWith(ExtrasPrefix) &&
+                !a.SupportsHumbleApp() &&
+                a.GameId.EndsWith(suffix, StringComparison.Ordinal));
+            if (old == null)
+            {
+                return null;
+            }
+
+            Logger.Info($"Humble: {old.GameId} -> {gameId}");
+            old.GameId = gameId;
+            PlayniteApi.Database.Games.Update(old);
+            return old;
+        }
+
+        private Dictionary<string, List<string>> LoadPlatformCache()
         {
             try
             {
-                var str = Encryption.DecryptFromFile(
-                    ExtrasFile,
-                    Encoding.UTF8,
-                    WindowsIdentity.GetCurrent().User.Value);
-                return Serialization.FromJson<Dictionary<string, Extra>>(str);
+                if (File.Exists(PlatformCacheFile))
+                {
+                    return Serialization.FromJsonFile<Dictionary<string, List<string>>>(PlatformCacheFile) ?? new Dictionary<string, List<string>>();
+                }
             }
-            catch (Exception)
+            catch (Exception e)
             {
-                return new Dictionary<string, Extra>();
+                Logger.Warn(e, "Humble platform cache could not be read; content pages will be read again.");
+            }
+
+            return new Dictionary<string, List<string>>();
+        }
+
+        private void SavePlatformCache(Dictionary<string, List<string>> cache)
+        {
+            try
+            {
+                FileSystem.PrepareSaveFile(PlatformCacheFile);
+                File.WriteAllText(PlatformCacheFile, Serialization.ToJson(cache));
+            }
+            catch (Exception e)
+            {
+                Logger.Warn(e, "Humble platform cache could not be saved.");
             }
         }
 
-        private List<Order> GetAllOrders()
+        private List<LibraryItem> GetLibraryItems(CancellationToken cancellationToken)
         {
             using (var view = PlayniteApi.WebViews.CreateOffscreenView(
                        new WebViewSettings
@@ -328,10 +302,10 @@ namespace HumbleLibrary
                        }))
             {
                 var api = new HumbleAccountClient(view);
-                var keys = api.GetLibraryKeys();
-                var orders = api.GetOrders(keys);
-                // Humble will return null items in library response on some accounts
-                return orders.Where(a => a != null).ToList();
+                var cache = LoadPlatformCache();
+                var items = api.GetLibrary(true, cache, cancellationToken);
+                SavePlatformCache(cache);
+                return items;
             }
         }
 
@@ -350,41 +324,32 @@ namespace HumbleLibrary
                 {
                     if (SettingsViewModel.Settings.ImportGeneralLibrary)
                     {
-                        var orders = GetAllOrders();
-                        var gameProducts = GetLibraryGames(orders);
-                        foreach (var product in gameProducts)
+                        var items = GetLibraryItems(args.CancelToken);
+                        var gameItems = GetLibraryGames(items);
+                        foreach (var item in gameItems)
                         {
-                            var gameId = GetGameId(product);
+                            var gameId = GetGameId(item);
                             if (PlayniteApi.ApplicationSettings.GetGameExcludedFromImport(gameId, Id))
                             {
                                 continue;
                             }
 
-                            var alreadyImported = PlayniteApi.Database.Games.FirstOrDefault(a => a.PluginId == Id && a.GameId == gameId);
+                            var alreadyImported = PlayniteApi.Database.Games.FirstOrDefault(a => a.PluginId == Id && a.GameId == gameId)
+                                ?? AdoptOldEntry(item, gameId);
                             if (alreadyImported == null)
                             {
                                 importedGames.Add(PlayniteApi.Database.ImportGame(new GameMetadata()
                                 {
-                                    Name = product.human_name.RemoveTrademarks(),
+                                    Name = item.title.RemoveTrademarks(),
                                     GameId = gameId,
-                                    Icon = product.icon.IsNullOrEmpty() ? null : new MetadataFile(product.icon),
-                                    Source = new MetadataNameProperty("Humble")
+                                    Source = new MetadataNameProperty("Humble"),
+                                    Platforms = new HashSet<MetadataProperty> { new MetadataSpecProperty("pc_windows") },
+                                    Links = new List<Link> { new Link(LibraryLinkName, HumbleAccountClient.ContentUrlPrefix + item.id) }
                                 }, this));
                             }
                         }
 
-                        if (SettingsViewModel.Settings.ImportGameExtras)
-                        {
-                            var extras = GetLibraryExtras(orders);
-                            foreach (var extra in extras)
-                            {
-                                var alreadyImported = PlayniteApi.Database.Games.FirstOrDefault(a => a.PluginId == Id && a.GameId == extra.GameId);
-                                if (alreadyImported == null)
-                                {
-                                    importedGames.Add(PlayniteApi.Database.ImportGame(extra, this));
-                                }
-                            }
-                        }
+                        Logger.Info($"Humble: {items.Count(a => a.IsDrmFree)} DRM-free items, {gameItems.Count} Windows games, {importedGames.Count} new.");
                     }
                 }
             }
