@@ -4,8 +4,6 @@ using Playnite.SDK.Data;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -91,84 +89,78 @@ namespace HumbleLibrary.Services
                 throw new Exception("User is not authenticated.");
             }
 
-            var cookieHeader = string.Join("; ", (webView.GetCookies() ?? new List<HttpCookie>())
-                .Where(c => c?.Domain != null && c.Domain.TrimStart('.').EndsWith("humblebundle.com", StringComparison.OrdinalIgnoreCase))
-                .GroupBy(c => c.Name).Select(g => g.First())
-                .Select(c => $"{c.Name}={c.Value}"));
-
+            // Requests go out from the library page itself: Humble's firewall blocks them from a plain HTTP client.
+            var fetch = new BrowserFetch(webView);
             var items = new List<LibraryItem>();
-            using (var http = NewHttpClient())
+            var actionId = FindFilterActionId(fetch, source);
+            var totalPages = 1;
+            for (var page = 1; page <= totalPages && page <= maxPages; page++)
             {
-                var actionId = FindFilterActionId(http, source);
-                var totalPages = 1;
-                for (var page = 1; page <= totalPages && page <= maxPages; page++)
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-
-                    if (page > 1)
-                    {
-                        Thread.Sleep(requestGapMs);
-                    }
-
-                    var rsc = PostFilter(http, actionId, cookieHeader, page);
-                    if (!TryParseLibraryPage(rsc, out var libraryPage))
-                    {
-                        if (page == 1 && !GetIsUserLoggedIn())
-                        {
-                            throw new Exception("User is not authenticated.");
-                        }
-
-                        throw new Exception($"Humble's library list could not be read (page {page}).");
-                    }
-
-                    items.AddRange(libraryPage.results.Where(a => a != null));
-                    totalPages = libraryPage.pagination?.totalPages ?? 1;
+                    break;
                 }
 
-                items = items.Where(a => !string.IsNullOrEmpty(a.id)).GroupBy(a => a.id).Select(g => g.First()).ToList();
-                logger.Info($"Humble library lists {items.Count} items.");
-                if (!readPlatforms)
+                if (page > 1)
                 {
-                    return items;
+                    Thread.Sleep(requestGapMs);
                 }
 
-                var read = 0;
-                foreach (var item in items.Where(a => a.IsDrmFree))
+                var rsc = PostFilter(fetch, actionId, page);
+                if (!TryParseLibraryPage(rsc, out var libraryPage))
                 {
-                    if (platformCache != null && platformCache.TryGetValue(item.id, out var cached) && cached != null)
+                    if (page == 1 && !GetIsUserLoggedIn())
                     {
-                        item.platforms = cached;
-                        continue;
+                        throw new Exception("User is not authenticated.");
                     }
 
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-
-                    if (read++ > 0)
-                    {
-                        Thread.Sleep(requestGapMs);
-                    }
-
-                    var platforms = GetContentPlatforms(http, cookieHeader, item.id);
-                    if (platforms == null)
-                    {
-                        continue;
-                    }
-
-                    item.platforms = platforms;
-                    if (platformCache != null)
-                    {
-                        platformCache[item.id] = platforms;
-                    }
+                    throw new Exception($"Humble's library list could not be read (page {page}).");
                 }
 
-                logger.Info($"Humble: read {read} DRM-free content pages.");
+                items.AddRange(libraryPage.results.Where(a => a != null));
+                totalPages = libraryPage.pagination?.totalPages ?? 1;
             }
+
+            items = items.Where(a => !string.IsNullOrEmpty(a.id)).GroupBy(a => a.id).Select(g => g.First()).ToList();
+            logger.Info($"Humble library lists {items.Count} items.");
+            if (!readPlatforms)
+            {
+                return items;
+            }
+
+            var read = 0;
+            foreach (var item in items.Where(a => a.IsDrmFree))
+            {
+                if (platformCache != null && platformCache.TryGetValue(item.id, out var cached) && cached != null)
+                {
+                    item.platforms = cached;
+                    continue;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (read++ > 0)
+                {
+                    Thread.Sleep(requestGapMs);
+                }
+
+                var platforms = GetContentPlatforms(fetch, item.id);
+                if (platforms == null)
+                {
+                    continue;
+                }
+
+                item.platforms = platforms;
+                if (platformCache != null)
+                {
+                    platformCache[item.id] = platforms;
+                }
+            }
+
+            logger.Info($"Humble: read {read} DRM-free content pages.");
 
             return items;
         }
@@ -252,69 +244,32 @@ namespace HumbleLibrary.Services
                 .ToList();
         }
 
-        private static List<string> GetContentPlatforms(HttpClient http, string cookieHeader, string entitlementId)
+        private static List<string> GetContentPlatforms(BrowserFetch fetch, string entitlementId)
         {
             if (string.IsNullOrEmpty(entitlementId) || !IdRegex.IsMatch(entitlementId))
             {
                 return null;
             }
 
-            try
+            var response = fetch.Get(ContentUrlPrefix + entitlementId);
+            var platforms = response.IsSuccess ? PlatformsFromContentPage(response.Text) : null;
+            if (platforms == null)
             {
-                using (var request = new HttpRequestMessage(HttpMethod.Get, ContentUrlPrefix + entitlementId))
-                {
-                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-                    request.Headers.TryAddWithoutValidation("Accept", "text/html");
-                    using (var response = http.SendAsync(request).GetAwaiter().GetResult())
-                    {
-                        var html = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                        var platforms = response.IsSuccessStatusCode ? PlatformsFromContentPage(html) : null;
-                        if (platforms != null)
-                        {
-                            return platforms;
-                        }
-
-                        logger.Warn($"Humble DRM-free item {entitlementId} could not be read (HTTP {(int)response.StatusCode}); skipped.");
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                logger.Warn(e, $"Humble DRM-free item {entitlementId} could not be read; skipped.");
+                logger.Warn($"Humble DRM-free item {entitlementId} could not be read (HTTP {response.Status}); skipped.");
             }
 
-            return null;
+            return platforms;
         }
 
-        private static HttpClient NewHttpClient()
-        {
-            var handler = new HttpClientHandler
-            {
-                UseCookies = false,
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-            };
-
-            var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
-            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
-            return http;
-        }
-
-        private static string FindFilterActionId(HttpClient http, string pageSource)
+        private static string FindFilterActionId(BrowserFetch fetch, string pageSource)
         {
             foreach (var chunk in ChunkRegex.Matches(pageSource).Cast<Match>().Select(m => m.Value).Distinct())
             {
-                try
+                var response = fetch.Get(siteUrl + chunk, "*/*");
+                var match = response.IsSuccess ? FilterActionRegex.Match(response.Text) : Match.Empty;
+                if (match.Success)
                 {
-                    var js = http.GetStringAsync(siteUrl + chunk).GetAwaiter().GetResult();
-                    var match = FilterActionRegex.Match(js);
-                    if (match.Success)
-                    {
-                        return match.Groups[1].Value;
-                    }
-                }
-                catch (Exception e)
-                {
-                    logger.Debug($"Humble script {chunk}: {e.Message}");
+                    return match.Groups[1].Value;
                 }
             }
 
@@ -327,7 +282,7 @@ namespace HumbleLibrary.Services
         /// the "_1_" prefix of the FormData reference "$K1", and the root field "0" must come last, because the
         /// server resolves "$K1" as soon as it reads the root.
         /// </summary>
-        private static string PostFilter(HttpClient http, string actionId, string cookieHeader, int page)
+        private static string PostFilter(BrowserFetch fetch, string actionId, int page)
         {
             var fields = new List<KeyValuePair<string, string>>
             {
@@ -343,36 +298,17 @@ namespace HumbleLibrary.Services
                 new KeyValuePair<string, string>("0", "[{\"results\":[],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":0},\"success\":true},\"$K1\"]"),
             };
 
-            var boundary = "----PlayniteHumble" + Guid.NewGuid().ToString("N").Substring(0, 16);
-            var body = new StringBuilder();
-            foreach (var field in fields)
+            var response = fetch.PostForm(libraryUrl, fields, new Dictionary<string, string>
             {
-                body.Append("--").Append(boundary).Append("\r\n")
-                    .Append("Content-Disposition: form-data; name=\"").Append(field.Key).Append("\"\r\n\r\n")
-                    .Append(field.Value).Append("\r\n");
+                ["Next-Action"] = actionId,
+                ["Accept"] = "text/x-component"
+            });
+            if (!response.IsSuccess)
+            {
+                logger.Warn($"Humble library page {page}: HTTP {response.Status}");
             }
 
-            body.Append("--").Append(boundary).Append("--\r\n");
-            using (var request = new HttpRequestMessage(HttpMethod.Post, libraryUrl))
-            {
-                request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body.ToString()));
-                request.Content.Headers.TryAddWithoutValidation("Content-Type", "multipart/form-data; boundary=" + boundary);
-                request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-                request.Headers.TryAddWithoutValidation("Next-Action", actionId);
-                request.Headers.TryAddWithoutValidation("Accept", "text/x-component");
-                request.Headers.TryAddWithoutValidation("Origin", siteUrl);
-                request.Headers.TryAddWithoutValidation("Referer", libraryUrl);
-                using (var response = http.SendAsync(request).GetAwaiter().GetResult())
-                {
-                    var text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        logger.Warn($"Humble library page {page}: HTTP {(int)response.StatusCode}");
-                    }
-
-                    return text;
-                }
-            }
+            return response.Text;
         }
     }
 }

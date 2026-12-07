@@ -172,6 +172,7 @@
     <Compile Include="Models\LibraryItem.cs" />
     <Compile Include="Models\Trove.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
+    <Compile Include="Services\BrowserFetch.cs" />
     <Compile Include="Services\HumbleAccountClient.cs" />
   </ItemGroup>
   <ItemGroup>

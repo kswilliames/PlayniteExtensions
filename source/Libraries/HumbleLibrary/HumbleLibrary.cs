@@ -297,7 +297,7 @@ namespace HumbleLibrary
             using (var view = PlayniteApi.WebViews.CreateOffscreenView(
                        new WebViewSettings
                        {
-                           JavaScriptEnabled = false,
+                           JavaScriptEnabled = true,
                            UserAgent = UserAgent
                        }))
             {
