@@ -365,7 +365,8 @@ namespace HumbleLibrary
                 {
                     using (PlayniteApi.Database.BufferedUpdate())
                     {
-                        var installedGames = GetInstalledGames();
+                        // Trove games can be listed without the Humble App; only install state needs it.
+                        var installedGames = Client.IsInstalled ? GetInstalledGames() : new List<InstalledTroveGame>();
                         foreach (var troveGame in GetTroveGames())
                         {
                             var installed = installedGames.FirstOrDefault(a => a.GameId == troveGame.GameId);
