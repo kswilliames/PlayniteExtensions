@@ -62,25 +62,16 @@ namespace HumbleLibrary
             }
             else
             {
-                Task.Run(async () =>
+                // Humble's redesigned library has no download API; open the game's library page instead, where the
+                // installer can be downloaded.
+                var page = Game.Links?.FirstOrDefault(a => a.Name == HumbleLibrary.LibraryLinkName)?.Url;
+                if (page.IsNullOrEmpty())
                 {
-                    try
-                    {
-                        using (var client = new HttpClient())
-                        {
-                            client.Timeout = new TimeSpan(0, 0, 10);
-                            client.DefaultRequestHeaders.Add("User-Agent", library.UserAgent);
-                            var machineName = Game.GameId.Substring(0, Game.GameId.LastIndexOf('_'));
-                            await client.PostAsync("https://humblebundle.com/api/v1/analytics/humbleapp/request/" + machineName, null);
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        logger.Error(e, "Failed to send Humble game request info.");
-                    }
-                });
+                    throw new Exception(ResourceProvider.GetString(LOC.HumbleNonTroveInstallError));
+                }
 
-                throw new Exception(ResourceProvider.GetString(LOC.HumbleNonTroveInstallError));
+                ProcessStarter.StartUrl(page);
+                InvokeOnInstallationCancelled(new GameInstallationCancelledEventArgs());
             }
         }
 
@@ -117,21 +108,8 @@ namespace HumbleLibrary
                 return extra.PermanentUrl;
             }
 
-            using (var view = library.PlayniteApi.WebViews.CreateOffscreenView(
-                       new WebViewSettings
-                       {
-                           JavaScriptEnabled = false,
-                           UserAgent = library.UserAgent
-                       }))
-            {
-                var api = new HumbleAccountClient(view);
-                var order = api.GetOrders(new List<string>() {extra.GameKey}).Single();
-                var actualDownload = order.subproducts
-                    .SelectMany(x => x.downloads)
-                    .SelectMany(x => x.download_struct)
-                    .Single(x => x.md5 == extra.Md5);
-                return actualDownload.url.web;
-            }
+            // Files of extras imported before 2026 were found through the old orders API, which is gone.
+            return HumbleLibrary.LibraryUrl;
         }
 
         public async void StartInstallWatcher()
