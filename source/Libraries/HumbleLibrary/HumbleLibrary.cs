@@ -151,7 +151,18 @@ namespace HumbleLibrary
             {
                 webClient.Headers["User-Agent"] = UserAgent;
                 var index = 0;
-                var pageData = webClient.DownloadString(catalogUrlBase + index);
+                string pageData;
+                try
+                {
+                    pageData = webClient.DownloadString(catalogUrlBase + index);
+                }
+                catch (WebException e)
+                {
+                    // Humble ended Trove; the redesigned site no longer serves the catalog.
+                    Logger.Warn($"Humble Trove catalog is not available ({e.Message}); no Trove games imported.");
+                    return games;
+                }
+
                 while (!pageData.IsNullOrEmpty())
                 {
                     if (Serialization.TryFromJson<List<TroveGame>>(pageData, out var troveGames))
